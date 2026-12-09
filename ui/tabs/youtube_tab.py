@@ -1,5 +1,6 @@
 import re
 
+from PySide6.QtCore import QThread, Signal
 from PySide6.QtWidgets import (
     QWidget,
     QVBoxLayout,
@@ -17,7 +18,36 @@ from PySide6.QtWidgets import (
 from core.config import get_youtube_api_key
 from core.youtube_api import parse_video_id
 from core.filesystem import list_existing_projects
+from core.youtube_download import (
+    HEAVY_DOWNLOAD_BYTES,
+    estimate_size,
+    fetch_formats,
+)
 from pipeline.runner import run_youtube_pipeline
+
+
+# Shown when the available qualities could not be fetched.
+FALLBACK_HEIGHTS = [2160, 1440, 1080, 720, 480, 360, 240, 144]
+
+
+class _FormatsThread(QThread):
+
+    done = Signal(str, object)
+
+    def __init__(self, video_id, parent=None):
+
+        super().__init__(parent)
+
+        self.video_id = video_id
+
+    def run(self):
+
+        try:
+            formats = fetch_formats(self.video_id)
+        except Exception:
+            formats = None
+
+        self.done.emit(self.video_id, formats)
 
 
 def slugify(value: str) -> str:
@@ -35,6 +65,8 @@ class YoutubeTab(QWidget):
         super().__init__(parent)
 
         self.video_urls = []
+        self.formats_cache = {}
+        self._format_threads = []
 
         self._build_ui()
 
@@ -114,6 +146,31 @@ class YoutubeTab(QWidget):
             checkbox.setChecked(False)
             layout.addWidget(checkbox)
 
+        self.download_video = QCheckBox(
+            "Download video (saved in the export folder)"
+        )
+        self.download_video.toggled.connect(self._on_download_toggled)
+        layout.addWidget(self.download_video)
+
+        quality_row = QHBoxLayout()
+
+        quality_label = QLabel("Quality")
+
+        self.quality_combo = QComboBox()
+        self.quality_combo.setEnabled(False)
+
+        self.quality_status = QLabel()
+        self.quality_status.setProperty("role", "subtitle")
+
+        quality_row.addWidget(quality_label)
+        quality_row.addWidget(self.quality_combo)
+        quality_row.addWidget(self.quality_status)
+        quality_row.addStretch()
+
+        layout.addLayout(quality_row)
+
+        self._rebuild_quality_options()
+
         self.key_status = QLabel()
         self.key_status.setProperty("role", "subtitle")
         layout.addWidget(self.key_status)
@@ -178,6 +235,8 @@ class YoutubeTab(QWidget):
 
         self.video_input.clear()
 
+        self._ensure_formats(video_id)
+
     def _remove_selected(self):
 
         for item in self.video_list.selectedItems():
@@ -187,6 +246,147 @@ class YoutubeTab(QWidget):
             self.video_list.takeItem(row)
 
             del self.video_urls[row]
+
+        self._rebuild_quality_options()
+
+    # -----------------------------------------------------------
+    # Video download quality
+    # -----------------------------------------------------------
+
+    def _video_ids(self):
+
+        return [
+            video_id
+            for video_id in (parse_video_id(url) for url in self.video_urls)
+            if video_id
+        ]
+
+    def _on_download_toggled(self, checked):
+
+        self.quality_combo.setEnabled(checked)
+
+        if checked:
+
+            for video_id in self._video_ids():
+                self._ensure_formats(video_id)
+
+        self._rebuild_quality_options()
+
+    def _ensure_formats(self, video_id):
+
+        if not self.download_video.isChecked():
+            return
+
+        if video_id in self.formats_cache:
+            return
+
+        self.formats_cache[video_id] = None
+
+        thread = _FormatsThread(video_id, self)
+        thread.done.connect(self._on_formats_ready)
+        thread.finished.connect(
+            lambda t=thread: self._format_threads.remove(t)
+            if t in self._format_threads else None
+        )
+
+        self._format_threads.append(thread)
+
+        thread.start()
+
+        self._rebuild_quality_options()
+
+    def _on_formats_ready(self, video_id, formats):
+
+        # None = fetch failed; keep a marker so it is not retried endlessly.
+        self.formats_cache[video_id] = formats or {"failed": True}
+
+        self._rebuild_quality_options()
+
+    def _rebuild_quality_options(self):
+
+        ids = self._video_ids()
+
+        pending = [v for v in ids if self.formats_cache.get(v) is None
+                   and self.download_video.isChecked()]
+
+        heights = set()
+        failed = False
+
+        for video_id in ids:
+
+            formats = self.formats_cache.get(video_id)
+
+            if not formats:
+                continue
+
+            if formats.get("failed"):
+                failed = True
+                continue
+
+            heights.update(formats.get("heights", []))
+
+        if failed and not heights:
+            heights = set(FALLBACK_HEIGHTS)
+
+        previous = self.quality_combo.currentData()
+
+        self.quality_combo.blockSignals(True)
+
+        self.quality_combo.clear()
+        self.quality_combo.addItem("Best available", None)
+
+        for height in sorted(heights, reverse=True):
+            self.quality_combo.addItem(f"{height}p", height)
+
+        index = self.quality_combo.findData(previous)
+        self.quality_combo.setCurrentIndex(max(index, 0))
+
+        self.quality_combo.blockSignals(False)
+
+        if pending:
+            self.quality_status.setText("checking available qualities...")
+        elif failed:
+            self.quality_status.setText(
+                "could not read qualities for some videos"
+            )
+        else:
+            self.quality_status.setText("")
+
+    def _confirm_heavy_download(self, max_height):
+
+        total = 0
+        unknown = 0
+
+        for video_id in self._video_ids():
+
+            formats = self.formats_cache.get(video_id)
+
+            size = estimate_size(formats, max_height) if (
+                formats and not formats.get("failed")
+            ) else None
+
+            if size:
+                total += size
+            else:
+                unknown += 1
+
+        if total < HEAVY_DOWNLOAD_BYTES:
+            return True
+
+        note = (
+            f"\n({unknown} video(s) with unknown size not counted.)"
+            if unknown else ""
+        )
+
+        answer = QMessageBox.question(
+            self,
+            "Large download",
+            f"The selected videos weigh about {total / 1024 ** 3:.1f} GB "
+            f"in total.{note}\n\nContinue? You can pick a lower quality "
+            "to reduce the size.",
+        )
+
+        return answer == QMessageBox.StandardButton.Yes
 
     # -----------------------------------------------------------
     # Settings
@@ -241,6 +441,22 @@ class YoutubeTab(QWidget):
 
             return None
 
+        download = self.download_video.isChecked()
+        quality = self.quality_combo.currentData() if download else None
+
+        if download and not destination_folder:
+
+            QMessageBox.warning(
+                self,
+                "No export folder",
+                "Choose an export folder: videos are saved there.",
+            )
+
+            return None
+
+        if download and not self._confirm_heavy_download(quality):
+            return None
+
         game_slug = project if project in list_existing_projects() else slugify(project)
 
         kwargs = {
@@ -252,6 +468,8 @@ class YoutubeTab(QWidget):
             "extract_transcripts": self.extract_transcripts.isChecked(),
             "process_transcripts": self.process_transcripts.isChecked(),
             "destination_folder": destination_folder,
+            "download_video": download,
+            "video_quality": quality,
         }
 
         return {"func": run_youtube_pipeline, "kwargs": kwargs, "game": game_slug}
@@ -265,3 +483,7 @@ class YoutubeTab(QWidget):
         self.process_comments.setEnabled(not running)
         self.extract_transcripts.setEnabled(not running)
         self.process_transcripts.setEnabled(not running)
+        self.download_video.setEnabled(not running)
+        self.quality_combo.setEnabled(
+            not running and self.download_video.isChecked()
+        )

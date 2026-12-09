@@ -44,7 +44,8 @@ from parsers.parse_youtube_transcripts import (
     parse_and_merge as parse_youtube_transcripts
 )
 
-from core.youtube_api import parse_video_id
+from core.youtube_api import parse_video_id, fetch_video_meta
+from core.youtube_download import download_video, VideoDownloadError
 
 from core.exporter import (
     export_parsed_reviews
@@ -734,6 +735,62 @@ def run_steam_pipeline(
 # YouTube pipeline
 # =============================================================
 
+def download_youtube_videos(
+    game,
+    video_ids,
+    api_key,
+    destination_folder,
+    max_height=None,
+    progress_callback=None,
+    cancel_event=None,
+):
+
+    outputs = []
+    total = len(video_ids) or 1
+
+    for index, video_id in enumerate(video_ids):
+
+        check_cancelled(cancel_event)
+
+        def sub_report(message, ratio=None, index=index):
+
+            if progress_callback:
+
+                overall = (index + (ratio or 0.0)) / total
+
+                progress_callback(message, ratio=min(overall, 1.0))
+
+        try:
+            meta = fetch_video_meta(video_id, api_key) or {}
+        except Exception as error:
+            logger.warning(f"No metadata for {video_id} : {error}")
+            meta = {}
+
+        try:
+
+            outputs.append(
+                download_video(
+                    game,
+                    video_id,
+                    destination_folder,
+                    max_height=max_height,
+                    channel_title=meta.get("channel_title"),
+                    video_title=meta.get("title"),
+                    progress_callback=sub_report,
+                    cancel_event=cancel_event,
+                )
+            )
+
+        except VideoDownloadError as error:
+
+            logger.error(f"Video download failed for {video_id} : {error}")
+
+    if not outputs:
+        raise PipelineError("No video could be downloaded")
+
+    return outputs
+
+
 def run_youtube_pipeline(
     game: str,
     video_urls: list,
@@ -743,6 +800,8 @@ def run_youtube_pipeline(
     extract_transcripts: bool = False,
     process_transcripts: bool = False,
     destination_folder: str = None,
+    download_video: bool = False,
+    video_quality: int = None,
     progress_callback=None,
     cancel_event=None,
 ):
@@ -752,6 +811,7 @@ def run_youtube_pipeline(
         "game": game,
         "videos": video_urls,
         "exported_files": [],
+        "downloaded_videos": [],
     }
 
     if not video_urls:
@@ -779,6 +839,13 @@ def run_youtube_pipeline(
 
     if process_transcripts:
         steps.append("process_transcripts")
+
+    if download_video:
+
+        if not destination_folder:
+            raise PipelineError("Choose an export folder to download videos")
+
+        steps.append("download_video")
 
     if destination_folder and (process or process_transcripts):
         steps.append("export")
@@ -847,6 +914,20 @@ def run_youtube_pipeline(
                     )
 
                 report("Processing YouTube transcripts complete", ratio=1.0)
+
+            elif action == "download_video":
+
+                logger.info("Downloading YouTube videos...")
+
+                result["downloaded_videos"] = download_youtube_videos(
+                    game,
+                    video_ids,
+                    api_key,
+                    destination_folder,
+                    max_height=video_quality,
+                    progress_callback=report,
+                    cancel_event=cancel_event,
+                )
 
             elif action == "export":
 
