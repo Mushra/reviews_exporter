@@ -12,7 +12,11 @@ logger = Logger(__name__)
 
 
 STORE_SEARCH_URL = "https://store.steampowered.com/api/storesearch/"
-APP_REVIEWS_URL = "https://store.steampowered.com/appreviews/{appid}"
+# The legacy store.steampowered.com/appreviews/<appid> endpoint was
+# deprecated by Valve (it now 302-redirects to the store homepage).
+APP_REVIEWS_URL = (
+    "https://api.steampowered.com/IUserReviewsService/GetAppReviews/v1/"
+)
 
 HEADERS = {
     "User-Agent":
@@ -133,9 +137,15 @@ def _request_json(url: str, params: dict, retries: int = 3):
                 params=params,
                 headers=HEADERS,
                 timeout=30,
+                allow_redirects=False,
             )
 
             response.raise_for_status()
+
+            if response.is_redirect:
+                raise RuntimeError(
+                    f"unexpected redirect to {response.headers.get('Location')}"
+                )
 
             return response.json()
 
@@ -145,7 +155,7 @@ def _request_json(url: str, params: dict, retries: int = 3):
                 f"Steam API error, attempt {attempt + 1}/{retries} : {error}"
             )
 
-            time.sleep(2)
+            time.sleep(2 * (attempt + 1))
 
     raise RuntimeError(f"Could not fetch Steam reviews for : {url}")
 
@@ -169,7 +179,7 @@ def fetch_reviews(
         if progress_callback:
             progress_callback(message, ratio=ratio)
 
-    url = APP_REVIEWS_URL.format(appid=appid)
+    url = APP_REVIEWS_URL
 
     cursor = "*"
     reviews = []
@@ -183,25 +193,32 @@ def fetch_reviews(
 
         check_cancelled(cancel_event)
 
-        params = {
-            "json": 1,
-            "filter": "recent",
-            "language": "all",
-            "review_type": "all",
-            "purchase_type": "all",
-            "num_per_page": num_per_page,
+        # filter 1 = recent, review_type 0 = all, purchase_type 1 = all
+        input_json = {
+            "appid": int(appid),
+            "filter": 1,
+            "languages": ["all"],
+            "review_type": 0,
+            "purchase_type": 1,
+            "num_per_page": min(num_per_page, 100),
             "cursor": cursor,
+            "filter_offtopic_activity": False,
         }
 
-        response = _request_json(url, params)
+        params = {"input_json": json.dumps(input_json)}
 
-        if response.get("success") != 1:
+        response = _request_json(url, params).get("response")
+
+        if not response:
             break
 
         query_summary = response.get("query_summary", {})
 
         if total is None:
-            total = query_summary.get("total_reviews", 0)
+            total = (
+                query_summary.get("total_reviews")
+                or response.get("total_matching", 0)
+            )
             logger.info(f"Steam appid {appid} : {total} reviews")
 
         batch = response.get("reviews", [])
